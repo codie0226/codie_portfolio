@@ -1,0 +1,79 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  id-token: write   # Required for OIDC authentication
+  contents: read
+
+jobs:
+  deploy:
+    name: Build + Deploy
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      # OIDC authentication — no long-lived keys needed
+      # Setup: create an IAM OIDC provider + role and store the role ARN as AWS_ROLE_ARN secret
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ap-northeast-2
+
+      # Detect if terraform/ files changed in this push
+      - name: Check for terraform changes
+        id: tf_changed
+        run: |
+          git fetch origin main --depth=2
+          if git diff --name-only HEAD~1 HEAD | grep -q '^terraform/'; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: hashicorp/setup-terraform@v3
+        if: steps.tf_changed.outputs.changed == 'true'
+        with:
+          terraform_version: '~> 1.5'
+
+      - name: Terraform Init
+        if: steps.tf_changed.outputs.changed == 'true'
+        working-directory: terraform
+        run: terraform init -input=false
+
+      - name: Terraform Apply
+        if: steps.tf_changed.outputs.changed == 'true'
+        working-directory: terraform
+        run: terraform apply -auto-approve -input=false
+
+      # Always sync app files (runs even without terraform changes)
+      - name: Sync dist/ to S3
+        run: |
+          aws s3 sync dist/ s3://${{ secrets.S3_BUCKET_NAME }} \
+            --delete \
+            --cache-control "public, max-age=31536000, immutable" \
+            --exclude "index.html"
+          aws s3 cp dist/index.html s3://${{ secrets.S3_BUCKET_NAME }}/index.html \
+            --cache-control "no-cache, no-store, must-revalidate"
+
+      # Invalidate only index.html — hashed assets never need invalidation
+      - name: Invalidate CloudFront index.html
+        run: |
+          aws cloudfront create-invalidation \
+            --distribution-id ${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }} \
+            --paths "/index.html"
