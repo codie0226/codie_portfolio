@@ -52,11 +52,12 @@ codie_portfolio/
 │   ├── data/           # projects.ts, skills.ts (TypeScript 상수)
 │   └── types.ts        # Project, Skill 인터페이스
 ├── terraform/          # ← 인프라 정의 (이게 포트폴리오의 일부)
-│   ├── main.tf         # providers, S3 backend
-│   ├── s3.tf           # S3 bucket + OAC bucket policy
-│   ├── cloudfront.tf   # CloudFront distribution + OAC + SPA error response
+│   ├── main.tf              # providers, S3 backend
+│   ├── s3.tf                # S3 bucket + OAC bucket policy
+│   ├── cloudfront.tf        # CloudFront distribution + OAC + SPA error response
 │   ├── variables.tf
-│   └── outputs.tf
+│   ├── outputs.tf
+│   └── iam-policy-deploy.json  # GitHub Actions용 최소 IAM 권한 정의
 ├── .github/
 │   └── workflows/
 │       ├── ci.yml      # PR: lint, test, build
@@ -94,10 +95,57 @@ aws cloudfront create-invalidation \
   --distribution-id $(terraform output -raw cloudfront_distribution_id) \
   --paths "/index.html"
 
-# 5. GitHub Secrets 설정
-# AWS_ROLE_ARN           - OIDC IAM Role ARN
-# S3_BUCKET_NAME         - terraform output s3_bucket_name
-# CLOUDFRONT_DISTRIBUTION_ID - terraform output cloudfront_distribution_id
+# 5. GitHub Actions OIDC 설정 (아래 "GitHub Actions IAM 설정" 참고)
+```
+
+## GitHub Actions IAM 설정
+
+GitHub Actions가 AWS에 접근하려면 OIDC Identity Provider + IAM Role이 필요합니다.
+
+### 1. AWS에서 GitHub OIDC Provider 생성
+
+IAM → Identity providers → Add provider:
+- Provider type: `OpenID Connect`
+- Provider URL: `https://token.actions.githubusercontent.com`
+- Audience: `sts.amazonaws.com`
+
+### 2. IAM Role 생성
+
+**Trust policy** (이 리포지터리의 main 브랜치만 허용):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": {
+      "Federated": "arn:aws:iam::ACCOUNT_ID:oidc-provider/token.actions.githubusercontent.com"
+    },
+    "Action": "sts:AssumeRoleWithWebIdentity",
+    "Condition": {
+      "StringEquals": {
+        "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+        "token.actions.githubusercontent.com:sub": "repo:codie0226/codie_portfolio:ref:refs/heads/main"
+      }
+    }
+  }]
+}
+```
+
+**Permission policy**: `terraform/iam-policy-deploy.json` 참고.
+
+각 Statement가 하는 일:
+- `TerraformStateRead` — S3 state 버킷 읽기/쓰기 (terraform init/apply)
+- `TerraformStateLock` — DynamoDB 상태 잠금 (terraform apply 중복 방지)
+- `SiteBucketManage` — 사이트 S3 버킷 생성/수정 + 파일 동기화
+- `CloudFrontManage` — CloudFront 배포 생성/수정 + 캐시 무효화
+
+### 3. GitHub Secrets 등록
+
+```
+AWS_ROLE_ARN                 = arn:aws:iam::ACCOUNT_ID:role/ROLE_NAME
+S3_BUCKET_NAME               = codie-portfolio-site
+CLOUDFRONT_DISTRIBUTION_ID   = terraform output -raw cloudfront_distribution_id
 ```
 
 ## 캐시 전략
